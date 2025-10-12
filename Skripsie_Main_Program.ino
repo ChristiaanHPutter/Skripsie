@@ -23,7 +23,7 @@
 // TEMPERATURE SENSING: Parallel Conversion (Option A)
 // - All 3 DS18B20 sensors convert simultaneously using broadcast command
 // - Total blocking time: 800ms (vs 2,400ms sequential)
-// - Temperature reading frequency: 1 second when RUNNING, 10 seconds when IDLE
+// - Temperature reading frequency: ~2 seconds when RUNNING, 10 seconds when IDLE
 // - No strain on MCU or sensors - this is the standard OneWire approach
 //
 // TIMER SYNCHRONIZATION:
@@ -32,6 +32,13 @@
 // - Display shows "Heat" while waiting for all chambers
 // - Display shows "Rdy" when chamber is ready but waiting for others
 // - Display shows time remaining once all chambers are ready
+//
+// DATA LOGGING MODE:
+// - Set DATA_LOGGING_MODE to true for clean CSV output
+// - BLE status updates disabled during logging to prevent serial corruption
+// - Timer starts from 1 second (resets on first temperature reading)
+// - CSV header prints when START button is pressed
+// - Serial.flush() ensures data integrity
 
 #include <U8g2lib.h>
 #include <Wire.h>
@@ -101,6 +108,14 @@ byte sensor3[8] = {0x28, 0x68, 0x60, 0xF8, 0x0F, 0x00, 0x00, 0x5F};
 #define TIME_MIN 0
 #define TIME_MAX 120
 
+// ==================== DATA LOGGING MODE ====================
+// Set to true for clean CSV output (Excel copy/paste)
+// Set to false for normal debug messages
+#define DATA_LOGGING_MODE true
+
+// Column headers for Excel (only printed once at startup)
+// Time(s), Chamber1(C), Chamber2(C), Chamber3(C), Heater(1-3/0=off), Motor(1/0)
+
 // ==================== STATE MACHINE ====================
 enum SystemState {
   STATE_IDLE,
@@ -149,6 +164,8 @@ unsigned long lastStatusSend = 0;
 bool displayNeedsUpdate = true;
 String receivedData = "";
 bool allChambersAtTemp = false;  // NEW: Global flag for synchronized timer start
+unsigned long runStartTime = 0;  // NEW: Track when system started running
+bool firstTempRead = false;  // NEW: Track if first reading has occurred
 
 // ==================== HEATING CONTROL GLOBALS ====================
 int activeHeater = -1;  // -1 = no heater active, 0-2 = heater number
@@ -192,12 +209,16 @@ bool chamberNeedsHeating(int chamber);
 class MyServerCallbacks: public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) {
       deviceConnected = true;
-      Serial.println("Device connected");
+      #if !DATA_LOGGING_MODE
+        Serial.println("Device connected");
+      #endif
     };
 
     void onDisconnect(BLEServer* pServer) {
       deviceConnected = false;
-      Serial.println("Device disconnected");
+      #if !DATA_LOGGING_MODE
+        Serial.println("Device disconnected");
+      #endif
     }
 };
 
@@ -207,8 +228,10 @@ class MyCallbacks: public BLECharacteristicCallbacks {
 
       if (rxValue.length() > 0) {
         receivedData = rxValue;
-        Serial.print("Received: ");
-        Serial.println(receivedData);
+        #if !DATA_LOGGING_MODE
+          Serial.print("Received: ");
+          Serial.println(receivedData);
+        #endif
         parseAppCommand(receivedData);
       }
     }
@@ -235,7 +258,9 @@ void loop() {
   if (!deviceConnected && oldDeviceConnected) {
     delay(500);
     pServer->startAdvertising();
-    Serial.println("Start advertising");
+    #if !DATA_LOGGING_MODE
+      Serial.println("Start advertising");
+    #endif
     oldDeviceConnected = deviceConnected;
   }
   
@@ -277,10 +302,15 @@ void loop() {
     }
   }
   
-  if (deviceConnected && millis() - lastStatusSend >= STATUS_SEND_INTERVAL) {
-    sendStatusToApp();
-    lastStatusSend = millis();
-  }
+  // Disable BLE status updates in data logging mode to prevent serial corruption
+  #if DATA_LOGGING_MODE
+    // Skip BLE status to keep serial output clean
+  #else
+    if (deviceConnected && millis() - lastStatusSend >= STATUS_SEND_INTERVAL) {
+      sendStatusToApp();
+      lastStatusSend = millis();
+    }
+  #endif
   
   switch (currentState) {
     case STATE_IDLE: handleStateIdle(); break;
@@ -295,7 +325,9 @@ void loop() {
 
 // ==================== HEATING CONTROL FUNCTIONS ====================
 void initializeHeatingControl() {
-  Serial.println("Initializing heating control...");
+  #if !DATA_LOGGING_MODE
+    Serial.println("Initializing heating control...");
+  #endif
   
   // Initialize control outputs - CRITICAL: Start in SAFE state
   pinMode(MOTOR_RELAY, OUTPUT);
@@ -313,7 +345,9 @@ void initializeHeatingControl() {
   currentPriorityIndex = 0;
   currentHeaterDuration = 0;
   
-  Serial.println("Heating control initialized - All heaters OFF");
+  #if !DATA_LOGGING_MODE
+    Serial.println("Heating control initialized - All heaters OFF");
+  #endif
 }
 
 void controlHeaters() {
@@ -346,9 +380,12 @@ void controlHeaters() {
     if (activeHeater >= 0) {
       turnOffAllHeaters();
       delayMicroseconds(MIN_OFF_TIME * 1000);  // Ensure SSR turns off
-      Serial.print("Heater ");
-      Serial.print(activeHeater + 1);
-      Serial.println(" turned OFF");
+      
+      #if !DATA_LOGGING_MODE
+        Serial.print("Heater ");
+        Serial.print(activeHeater + 1);
+        Serial.println(" turned OFF");
+      #endif
     }
     
     // Find next chamber in priority order that needs heating
@@ -388,19 +425,21 @@ void controlHeaters() {
         currentHeaterDuration = PRIORITY_3_TIME;
       }
       
-      Serial.print("HEATER ON: Chamber ");
-      Serial.print(activeHeater + 1);
-      Serial.print(" (Priority ");
-      Serial.print(currentPriorityIndex + 1);
-      Serial.print(" - ");
-      Serial.print(currentHeaterDuration / 1000);
-      Serial.print("s) | Current: ");
-      Serial.print(chambers[activeHeater].currentTemp, 1);
-      Serial.print("°C | Target: ");
-      Serial.print(chambers[activeHeater].targetTemp, 1);
-      Serial.print("°C | Deficit: ");
-      Serial.print(calculateHeatDeficit(activeHeater), 1);
-      Serial.println("°C");
+      #if !DATA_LOGGING_MODE
+        Serial.print("HEATER ON: Chamber ");
+        Serial.print(activeHeater + 1);
+        Serial.print(" (Priority ");
+        Serial.print(currentPriorityIndex + 1);
+        Serial.print(" - ");
+        Serial.print(currentHeaterDuration / 1000);
+        Serial.print("s) | Current: ");
+        Serial.print(chambers[activeHeater].currentTemp, 1);
+        Serial.print("°C | Target: ");
+        Serial.print(chambers[activeHeater].targetTemp, 1);
+        Serial.print("°C | Deficit: ");
+        Serial.print(calculateHeatDeficit(activeHeater), 1);
+        Serial.println("°C");
+      #endif
       
       // Move to next priority position for next cycle
       currentPriorityIndex = (currentPriorityIndex + 1) % NUM_CHAMBERS;
@@ -410,7 +449,10 @@ void controlHeaters() {
       activeHeater = -1;
       currentHeaterDuration = 0;
       currentPriorityIndex = 0;  // Reset for next cycle
-      Serial.println("All heaters OFF - All chambers at temperature");
+      
+      #if !DATA_LOGGING_MODE
+        Serial.println("All heaters OFF - All chambers at temperature");
+      #endif
     }
     
     lastHeaterSwitch = currentTime;
@@ -499,14 +541,19 @@ void controlMotor() {
   if (shouldRun != motorRunning) {
     digitalWrite(MOTOR_RELAY, shouldRun ? HIGH : LOW);
     motorRunning = shouldRun;
-    Serial.print("MOTOR: ");
-    Serial.println(shouldRun ? "ON" : "OFF");
+    
+    #if !DATA_LOGGING_MODE
+      Serial.print("MOTOR: ");
+      Serial.println(shouldRun ? "ON" : "OFF");
+    #endif
   }
 }
 
 // ==================== BLE FUNCTIONS ====================
 void initializeBLE() {
-  Serial.println("Initializing BLE...");
+  #if !DATA_LOGGING_MODE
+    Serial.println("Initializing BLE...");
+  #endif
   
   BLEDevice::init("Multi-Chambered Sous Vide Cooker");
   pServer = BLEDevice::createServer();
@@ -529,8 +576,10 @@ void initializeBLE() {
   pService->start();
   pServer->getAdvertising()->start();
   
-  Serial.println("BLE initialized - Multi-Chambered Sous Vide Cooker");
-  Serial.println("Waiting for connection...");
+  #if !DATA_LOGGING_MODE
+    Serial.println("BLE initialized - Multi-Chambered Sous Vide Cooker");
+    Serial.println("Waiting for connection...");
+  #endif
 }
 
 void sendBLEData(String data) {
@@ -563,13 +612,15 @@ void parseAppCommand(String command) {
           chambers[chamber].targetTemp = temp;
           chambers[chamber].targetTime = time;
           
-          Serial.print("Chamber ");
-          Serial.print(chamber + 1);
-          Serial.print(" set to ");
-          Serial.print(temp);
-          Serial.print("°C for ");
-          Serial.print(time);
-          Serial.println(" minutes");
+          #if !DATA_LOGGING_MODE
+            Serial.print("Chamber ");
+            Serial.print(chamber + 1);
+            Serial.print(" set to ");
+            Serial.print(temp);
+            Serial.print("°C for ");
+            Serial.print(time);
+            Serial.println(" minutes");
+          #endif
         }
       }
       
@@ -746,10 +797,18 @@ void handleButtonPress(int buttonIndex) {
         currentHeaterDuration = 0;
         digitalWrite(MOTOR_RELAY, LOW);
         motorRunning = false;
-        allChambersAtTemp = false;  // Reset timer sync flag
+        allChambersAtTemp = false;
+        firstTempRead = false;
         sendBLEData("EVENT:STOPPED\n");
       } else {
         currentState = STATE_RUNNING;
+        firstTempRead = false;  // Reset flag - timer will start on first temp read
+        
+        #if DATA_LOGGING_MODE
+          // Print CSV header at start of each run
+          Serial.println("\nTime_s,Chamber1_C,Chamber2_C,Chamber3_C,Target1_C,Target2_C,Target3_C,Active_Heater,Motor_On,All_Ready");
+        #endif
+        
         for (int i = 0; i < NUM_CHAMBERS; i++) {
           if (chambers[i].targetTemp >= TEMP_MIN) {
             chambers[i].isActive = true;
@@ -758,10 +817,10 @@ void handleButtonPress(int buttonIndex) {
             chambers[i].timerLastUpdate = millis();
           }
         }
-        lastHeaterSwitch = millis();  // Initialize heater switch timer
-        currentPriorityIndex = 0;  // Start at highest priority
-        currentHeaterDuration = 0;  // Will be set on first switch
-        allChambersAtTemp = false;  // Reset timer sync flag
+        lastHeaterSwitch = millis();
+        currentPriorityIndex = 0;
+        currentHeaterDuration = 0;
+        allChambersAtTemp = false;
         sendBLEData("EVENT:STARTED\n");
       }
       break;
@@ -858,30 +917,69 @@ void updateTemperatures() {
         chambers[i].timerStarted = true;
         chambers[i].timerLastUpdate = currentTime;
         
-        Serial.print("Timer started for Chamber ");
-        Serial.println(i + 1);
+        #if !DATA_LOGGING_MODE
+          Serial.print("Timer started for Chamber ");
+          Serial.println(i + 1);
+        #endif
       }
     }
     
     // Send BLE notification that all chambers are ready
     sendBLEData("EVENT:ALL_CHAMBERS_READY\n");
-    Serial.println("*** ALL CHAMBERS AT TEMPERATURE - TIMERS STARTED ***");
+    
+    #if !DATA_LOGGING_MODE
+      Serial.println("*** ALL CHAMBERS AT TEMPERATURE - TIMERS STARTED ***");
+    #endif
   }
   
-  // Debug output
+  // Output data for logging or debugging
   if (currentState == STATE_RUNNING) {
-    Serial.print("Temps: ");
-    for (int i = 0; i < NUM_CHAMBERS; i++) {
-      Serial.print("C");
-      Serial.print(i + 1);
-      Serial.print(":");
-      Serial.print(chambers[i].currentTemp, 1);
-      Serial.print("°C");
-      if (chambers[i].atTemperature) Serial.print("✓");
-      Serial.print(" ");
-    }
-    if (allChambersAtTemp) Serial.print("[TIMERS RUNNING]");
-    Serial.println();
+    #if DATA_LOGGING_MODE
+      // Set runStartTime on first temperature read to ensure Time_s starts at 1
+      if (!firstTempRead) {
+        runStartTime = millis();
+        firstTempRead = true;
+      }
+      
+      // Clean CSV format for Excel: Time, C1, C2, C3, T1, T2, T3, Heater, Motor, Ready
+      // Calculate elapsed time since first temperature reading (starting from 1 second)
+      unsigned long elapsedTime = ((millis() - runStartTime) / 1000) + 1;
+      
+      Serial.print(elapsedTime);
+      Serial.print(",");
+      Serial.print(chambers[0].currentTemp, 2);
+      Serial.print(",");
+      Serial.print(chambers[1].currentTemp, 2);
+      Serial.print(",");
+      Serial.print(chambers[2].currentTemp, 2);
+      Serial.print(",");
+      Serial.print(chambers[0].targetTemp, 1);
+      Serial.print(",");
+      Serial.print(chambers[1].targetTemp, 1);
+      Serial.print(",");
+      Serial.print(chambers[2].targetTemp, 1);
+      Serial.print(",");
+      Serial.print(activeHeater >= 0 ? activeHeater + 1 : 0);
+      Serial.print(",");
+      Serial.print(motorRunning ? 1 : 0);
+      Serial.print(",");
+      Serial.println(allChambersAtTemp ? 1 : 0);
+      Serial.flush();  // Force immediate transmission to prevent buffer corruption
+    #else
+      // Debug output with labels
+      Serial.print("Temps: ");
+      for (int i = 0; i < NUM_CHAMBERS; i++) {
+        Serial.print("C");
+        Serial.print(i + 1);
+        Serial.print(":");
+        Serial.print(chambers[i].currentTemp, 1);
+        Serial.print("°C");
+        if (chambers[i].atTemperature) Serial.print("✓");
+        Serial.print(" ");
+      }
+      if (allChambersAtTemp) Serial.print("[TIMERS RUNNING]");
+      Serial.println();
+    #endif
   }
 }
 
