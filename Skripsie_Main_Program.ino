@@ -13,6 +13,13 @@
 // - All chambers heat gradually, but most critical gets more time
 // - Motor ON when any chamber is active
 //
+// HEATING CONTROL vs READY STATUS:
+// - Heating turns ON when: temp < (setpoint - 0.5°C)
+// - Heating turns OFF when: temp > (setpoint + 0.5°C)
+// - Chamber is READY (green LED) when: temp >= (setpoint - 0.5°C)
+// - This allows cooking to start as soon as temp reaches target
+//   even if it overshoots slightly (e.g., 42°C when target is 40°C)
+//
 // TEMPERATURE SENSING: Parallel Conversion (Option A)
 // - All 3 DS18B20 sensors convert simultaneously using broadcast command
 // - Total blocking time: 800ms (vs 2,400ms sequential)
@@ -453,6 +460,10 @@ bool chamberNeedsHeating(int chamber) {
   // 1. It's active
   // 2. Target temp is set (>= TEMP_MIN)
   // 3. Current temp is below (target - hysteresis)
+  //
+  // NOTE: This is separate from "ready to cook" status
+  //       Heating control uses hysteresis to prevent oscillation
+  //       Ready status uses a threshold (temp >= target - tolerance)
   
   if (!chambers[chamber].isActive) {
     return false;
@@ -465,7 +476,7 @@ bool chamberNeedsHeating(int chamber) {
   float error = chambers[chamber].targetTemp - chambers[chamber].currentTemp;
   
   // Bang-bang control with hysteresis
-  // Need heating if below lower bound
+  // Need heating if below lower bound: (target - 0.5°C)
   if (error > TEMP_HYSTERESIS) {
     return true;
   }
@@ -809,10 +820,12 @@ void updateTemperatures() {
   chambers[1].currentTemp = readSensorResult(sensor2);
   chambers[2].currentTemp = readSensorResult(sensor3);
   
-  // Check if each active chamber is at temperature
+  // Check if each active chamber is at temperature (ready to cook)
+  // Chamber is ready if temp is at or above target (within small tolerance below)
   for (int i = 0; i < NUM_CHAMBERS; i++) {
     if (chambers[i].isActive && chambers[i].targetTemp >= TEMP_MIN) {
-      if (abs(chambers[i].currentTemp - chambers[i].targetTemp) <= TEMP_TOLERANCE) {
+      // Ready to cook if at or above setpoint (allow 0.5°C below for stability)
+      if (chambers[i].currentTemp >= (chambers[i].targetTemp - TEMP_TOLERANCE)) {
         chambers[i].atTemperature = true;
       } else {
         chambers[i].atTemperature = false;
