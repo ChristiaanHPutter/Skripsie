@@ -1,5 +1,30 @@
-// ESP32 Sous Vide Controller - BLE Communication
+// ESP32 Sous Vide Controller - BLE Communication with Heating Control
 // Hardware: ESP32 DevKit V1 with SH1106 OLED, 5 buttons, 6 LEDs, 3 DS18B20 sensors
+//
+// HEATING CONTROL ALGORITHM: Time-Weighted Priority Sequential Bang-Bang
+// - Bang-Bang Control: ±0.5°C hysteresis band (no PWM)
+// - Only ONE heater active at any time (guaranteed)
+// - Priority based on temperature deficit (how far below target)
+// - Time allocation per heating cycle:
+//   * Highest priority (biggest deficit): 4 seconds
+//   * Second priority: 2 seconds
+//   * Third priority: 2 seconds
+//   * Total cycle: 8 seconds (then recalculates priorities)
+// - All chambers heat gradually, but most critical gets more time
+// - Motor ON when any chamber is active
+//
+// TEMPERATURE SENSING: Parallel Conversion (Option A)
+// - All 3 DS18B20 sensors convert simultaneously using broadcast command
+// - Total blocking time: 800ms (vs 2,400ms sequential)
+// - Temperature reading frequency: 1 second when RUNNING, 10 seconds when IDLE
+// - No strain on MCU or sensors - this is the standard OneWire approach
+//
+// TIMER SYNCHRONIZATION:
+// - Timers only start when ALL active chambers reach target temperature
+// - All timers start counting down together (synchronized cooking start)
+// - Display shows "Heat" while waiting for all chambers
+// - Display shows "Rdy" when chamber is ready but waiting for others
+// - Display shows time remaining once all chambers are ready
 
 #include <U8g2lib.h>
 #include <Wire.h>
@@ -25,6 +50,20 @@
 #define LED_6 15
 #define ONEWIRE_BUS 25
 
+// ==================== HEATING CONTROL PINS ====================
+#define MOTOR_RELAY 16    // Motor relay control
+#define HEATER_1 4        // Zone 1 heating element
+#define HEATER_2 17       // Zone 2 heating element  
+#define HEATER_3 14       // Zone 3 heating element
+
+// ==================== HEATING CONTROL PARAMETERS ====================
+#define TEMP_HYSTERESIS 0.5          // ±0.5°C hysteresis band for bang-bang
+#define PRIORITY_1_TIME 4000         // Highest priority: 4 seconds
+#define PRIORITY_2_TIME 2000         // Second priority: 2 seconds
+#define PRIORITY_3_TIME 2000         // Third priority: 2 seconds
+#define MIN_OFF_TIME 10              // Minimum 10ms off time between switches
+#define TEMP_READ_INTERVAL_HEATING 1000  // Read temp every 1 second when heating
+
 // ==================== BLE UUIDs ====================
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID_RX "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -47,7 +86,6 @@ byte sensor3[8] = {0x28, 0x68, 0x60, 0xF8, 0x0F, 0x00, 0x00, 0x5F};
 #define NUM_BUTTONS 5
 #define NUM_CHAMBERS 3
 #define DEBOUNCE_DELAY 50
-#define TEMP_READ_INTERVAL 10000
 #define TIMER_UPDATE_INTERVAL 60000
 #define STATUS_SEND_INTERVAL 2000
 #define TEMP_TOLERANCE 0.5
@@ -103,6 +141,15 @@ unsigned long lastButtonPress = 0;
 unsigned long lastStatusSend = 0;
 bool displayNeedsUpdate = true;
 String receivedData = "";
+bool allChambersAtTemp = false;  // NEW: Global flag for synchronized timer start
+
+// ==================== HEATING CONTROL GLOBALS ====================
+int activeHeater = -1;  // -1 = no heater active, 0-2 = heater number
+unsigned long lastHeaterSwitch = 0;
+bool motorRunning = false;
+int heatingPriority[NUM_CHAMBERS];  // Priority queue for heating
+int currentPriorityIndex = 0;  // Which priority position we're currently heating
+unsigned long currentHeaterDuration = 0;  // How long current heater should stay on
 
 // ==================== FUNCTION DECLARATIONS ====================
 void parseAppCommand(String command);
@@ -124,6 +171,15 @@ void adjustTemperature(int delta);
 void adjustTime(int delta);
 float readTemperatureFromSensor(byte addr[8]);
 void sendStatusToApp();
+
+// NEW: Heating control functions
+void initializeHeatingControl();
+void controlHeaters();
+void controlMotor();
+void turnOffAllHeaters();
+void calculateHeatingPriority();
+float calculateHeatDeficit(int chamber);
+bool chamberNeedsHeating(int chamber);
 
 // ==================== BLE CALLBACKS ====================
 class MyServerCallbacks: public BLEServerCallbacks {
@@ -158,6 +214,7 @@ void setup() {
   Serial.println("\n=== ESP32 Sous Vide Controller ===");
   
   initializeHardware();
+  initializeHeatingControl();  // NEW: Initialize heating control
   initializeChambers();
   initializeBLE();
   
@@ -186,8 +243,12 @@ void loop() {
     displayNeedsUpdate = false;
   }
   
+  // Adjust temperature reading interval based on state
+  unsigned long tempInterval = (currentState == STATE_RUNNING) ? 
+                                TEMP_READ_INTERVAL_HEATING : 10000;
+  
   unsigned long timeSinceButton = millis() - lastButtonPress;
-  if (millis() - lastTempRead >= TEMP_READ_INTERVAL && timeSinceButton > 5000) {
+  if (millis() - lastTempRead >= tempInterval && timeSinceButton > 5000) {
     updateTemperatures();
     lastTempRead = millis();
     displayNeedsUpdate = true;
@@ -195,6 +256,18 @@ void loop() {
   
   if (currentState == STATE_RUNNING) {
     updateTimers();
+    controlHeaters();  // NEW: Control heating elements
+    controlMotor();    // NEW: Control motor
+  } else {
+    // Ensure everything is off when not running
+    if (activeHeater != -1) {
+      turnOffAllHeaters();
+      activeHeater = -1;
+    }
+    if (motorRunning) {
+      digitalWrite(MOTOR_RELAY, LOW);
+      motorRunning = false;
+    }
   }
   
   if (deviceConnected && millis() - lastStatusSend >= STATUS_SEND_INTERVAL) {
@@ -211,6 +284,213 @@ void loop() {
   
   updateLEDs();
   delay(1);
+}
+
+// ==================== HEATING CONTROL FUNCTIONS ====================
+void initializeHeatingControl() {
+  Serial.println("Initializing heating control...");
+  
+  // Initialize control outputs - CRITICAL: Start in SAFE state
+  pinMode(MOTOR_RELAY, OUTPUT);
+  pinMode(HEATER_1, OUTPUT);
+  pinMode(HEATER_2, OUTPUT);
+  pinMode(HEATER_3, OUTPUT);
+  
+  digitalWrite(MOTOR_RELAY, LOW);  // Motor OFF
+  digitalWrite(HEATER_1, LOW);     // All heaters OFF
+  digitalWrite(HEATER_2, LOW);
+  digitalWrite(HEATER_3, LOW);
+  
+  activeHeater = -1;
+  motorRunning = false;
+  currentPriorityIndex = 0;
+  currentHeaterDuration = 0;
+  
+  Serial.println("Heating control initialized - All heaters OFF");
+}
+
+void controlHeaters() {
+  unsigned long currentTime = millis();
+  
+  // Calculate which chambers need heating and their priorities
+  calculateHeatingPriority();
+  
+  // Check if it's time to switch to next chamber
+  bool shouldSwitch = false;
+  
+  // Switch if current heater time is up
+  if (currentTime - lastHeaterSwitch >= currentHeaterDuration) {
+    shouldSwitch = true;
+  }
+  
+  // Also switch immediately if current heater's chamber no longer needs heat
+  if (activeHeater >= 0 && !chamberNeedsHeating(activeHeater)) {
+    shouldSwitch = true;
+  }
+  
+  // Also switch if there's no active heater but there's a chamber needing heat
+  if (activeHeater == -1) {
+    shouldSwitch = true;
+  }
+  
+  // Perform switch if needed
+  if (shouldSwitch) {
+    // Turn off current heater with minimum off time
+    if (activeHeater >= 0) {
+      turnOffAllHeaters();
+      delayMicroseconds(MIN_OFF_TIME * 1000);  // Ensure SSR turns off
+      Serial.print("Heater ");
+      Serial.print(activeHeater + 1);
+      Serial.println(" turned OFF");
+    }
+    
+    // Find next chamber in priority order that needs heating
+    int nextHeater = -1;
+    int startIndex = currentPriorityIndex;
+    int attempts = 0;
+    
+    // Try to find a chamber that needs heating, cycling through priorities
+    while (attempts < NUM_CHAMBERS) {
+      int chamber = heatingPriority[currentPriorityIndex];
+      
+      if (chamberNeedsHeating(chamber)) {
+        nextHeater = chamber;
+        break;
+      }
+      
+      // Move to next priority position
+      currentPriorityIndex = (currentPriorityIndex + 1) % NUM_CHAMBERS;
+      attempts++;
+    }
+    
+    // Turn on next heater (if any)
+    if (nextHeater >= 0) {
+      int heaterPins[] = {HEATER_1, HEATER_2, HEATER_3};
+      digitalWrite(heaterPins[nextHeater], HIGH);
+      activeHeater = nextHeater;
+      
+      // Assign time duration based on priority position
+      if (currentPriorityIndex == 0) {
+        // Highest priority - 4 seconds
+        currentHeaterDuration = PRIORITY_1_TIME;
+      } else if (currentPriorityIndex == 1) {
+        // Second priority - 2 seconds
+        currentHeaterDuration = PRIORITY_2_TIME;
+      } else {
+        // Third priority - 2 seconds
+        currentHeaterDuration = PRIORITY_3_TIME;
+      }
+      
+      Serial.print("HEATER ON: Chamber ");
+      Serial.print(activeHeater + 1);
+      Serial.print(" (Priority ");
+      Serial.print(currentPriorityIndex + 1);
+      Serial.print(" - ");
+      Serial.print(currentHeaterDuration / 1000);
+      Serial.print("s) | Current: ");
+      Serial.print(chambers[activeHeater].currentTemp, 1);
+      Serial.print("°C | Target: ");
+      Serial.print(chambers[activeHeater].targetTemp, 1);
+      Serial.print("°C | Deficit: ");
+      Serial.print(calculateHeatDeficit(activeHeater), 1);
+      Serial.println("°C");
+      
+      // Move to next priority position for next cycle
+      currentPriorityIndex = (currentPriorityIndex + 1) % NUM_CHAMBERS;
+      
+    } else {
+      // No chambers need heating
+      activeHeater = -1;
+      currentHeaterDuration = 0;
+      currentPriorityIndex = 0;  // Reset for next cycle
+      Serial.println("All heaters OFF - All chambers at temperature");
+    }
+    
+    lastHeaterSwitch = currentTime;
+  }
+}
+
+void turnOffAllHeaters() {
+  digitalWrite(HEATER_1, LOW);
+  digitalWrite(HEATER_2, LOW);
+  digitalWrite(HEATER_3, LOW);
+}
+
+void calculateHeatingPriority() {
+  // Initialize priority array
+  for (int i = 0; i < NUM_CHAMBERS; i++) {
+    heatingPriority[i] = i;
+  }
+  
+  // Bubble sort by heat deficit (descending - highest deficit first)
+  for (int i = 0; i < NUM_CHAMBERS - 1; i++) {
+    for (int j = 0; j < NUM_CHAMBERS - 1 - i; j++) {
+      int chamber1 = heatingPriority[j];
+      int chamber2 = heatingPriority[j + 1];
+      
+      float deficit1 = calculateHeatDeficit(chamber1);
+      float deficit2 = calculateHeatDeficit(chamber2);
+      
+      if (deficit2 > deficit1) {
+        // Swap
+        int temp = heatingPriority[j];
+        heatingPriority[j] = heatingPriority[j + 1];
+        heatingPriority[j + 1] = temp;
+      }
+    }
+  }
+}
+
+float calculateHeatDeficit(int chamber) {
+  if (!chamberNeedsHeating(chamber)) {
+    return -1000.0;  // Not a candidate for heating
+  }
+  return chambers[chamber].targetTemp - chambers[chamber].currentTemp;
+}
+
+bool chamberNeedsHeating(int chamber) {
+  // Chamber needs heating if:
+  // 1. It's active
+  // 2. Target temp is set (>= TEMP_MIN)
+  // 3. Current temp is below (target - hysteresis)
+  
+  if (!chambers[chamber].isActive) {
+    return false;
+  }
+  
+  if (chambers[chamber].targetTemp < TEMP_MIN) {
+    return false;
+  }
+  
+  float error = chambers[chamber].targetTemp - chambers[chamber].currentTemp;
+  
+  // Bang-bang control with hysteresis
+  // Need heating if below lower bound
+  if (error > TEMP_HYSTERESIS) {
+    return true;
+  }
+  
+  return false;
+}
+
+void controlMotor() {
+  // Motor should be ON if ANY chamber is active
+  bool shouldRun = false;
+  
+  for (int i = 0; i < NUM_CHAMBERS; i++) {
+    if (chambers[i].isActive) {
+      shouldRun = true;
+      break;
+    }
+  }
+  
+  // Update motor state if changed
+  if (shouldRun != motorRunning) {
+    digitalWrite(MOTOR_RELAY, shouldRun ? HIGH : LOW);
+    motorRunning = shouldRun;
+    Serial.print("MOTOR: ");
+    Serial.println(shouldRun ? "ON" : "OFF");
+  }
 }
 
 // ==================== BLE FUNCTIONS ====================
@@ -312,6 +592,20 @@ void sendStatusToApp() {
     case STATE_RUNNING: status += "RUNNING"; break;
     case STATE_PAUSED: status += "PAUSED"; break;
   }
+  
+  // Add heating status
+  status += "|HEATER:";
+  if (activeHeater >= 0) {
+    status += "C" + String(activeHeater + 1);
+  } else {
+    status += "OFF";
+  }
+  status += "|MOTOR:";
+  status += motorRunning ? "ON" : "OFF";
+  
+  // Add timer sync status
+  status += "|TIMERS:";
+  status += allChambersAtTemp ? "STARTED" : "WAITING";
   
   status += "\n";
   sendBLEData(status);
@@ -434,6 +728,14 @@ void handleButtonPress(int buttonIndex) {
           chambers[i].atTemperature = false;
           chambers[i].timerStarted = false;
         }
+        // Turn off all heating when stopping
+        turnOffAllHeaters();
+        activeHeater = -1;
+        currentPriorityIndex = 0;
+        currentHeaterDuration = 0;
+        digitalWrite(MOTOR_RELAY, LOW);
+        motorRunning = false;
+        allChambersAtTemp = false;  // Reset timer sync flag
         sendBLEData("EVENT:STOPPED\n");
       } else {
         currentState = STATE_RUNNING;
@@ -445,6 +747,10 @@ void handleButtonPress(int buttonIndex) {
             chambers[i].timerLastUpdate = millis();
           }
         }
+        lastHeaterSwitch = millis();  // Initialize heater switch timer
+        currentPriorityIndex = 0;  // Start at highest priority
+        currentHeaterDuration = 0;  // Will be set on first switch
+        allChambersAtTemp = false;  // Reset timer sync flag
         sendBLEData("EVENT:STARTED\n");
       }
       break;
@@ -470,41 +776,99 @@ void adjustTime(int delta) {
 }
 
 // ==================== SENSOR UPDATES ====================
-float readTemperatureFromSensor(byte addr[8]) {
+// Read result from a sensor (after conversion has completed)
+float readSensorResult(byte addr[8]) {
   byte data[12];
+  
   ds.reset();
   ds.select(addr);
-  ds.write(0x44, 1);
-  delay(800);
-  ds.reset();
-  ds.select(addr);
-  ds.write(0xBE);
-  for (int i = 0; i < 9; i++) data[i] = ds.read();
+  ds.write(0xBE);  // Read Scratchpad command
+  
+  for (int i = 0; i < 9; i++) {
+    data[i] = ds.read();
+  }
+  
   byte MSB = data[1];
   byte LSB = data[0];
   float tempRead = ((MSB << 8) | LSB);
   return tempRead / 16.0;
 }
 
+// OPTION A: Parallel Conversion - All sensors convert simultaneously
 void updateTemperatures() {
-  chambers[0].currentTemp = readTemperatureFromSensor(sensor1);
-  chambers[1].currentTemp = readTemperatureFromSensor(sensor2);
-  chambers[2].currentTemp = readTemperatureFromSensor(sensor3);
+  // Start conversion on ALL sensors at once (broadcast command)
+  ds.reset();
+  ds.skip();           // Skip ROM - address all devices on bus
+  ds.write(0x44, 1);   // Start temperature conversion on all sensors
   
+  // Wait for conversion to complete (only once for all sensors!)
+  delay(800);  // 750ms required for 12-bit resolution, 800ms for safety
+  
+  // Now read results from each sensor (fast, no waiting)
+  chambers[0].currentTemp = readSensorResult(sensor1);
+  chambers[1].currentTemp = readSensorResult(sensor2);
+  chambers[2].currentTemp = readSensorResult(sensor3);
+  
+  // Check if each active chamber is at temperature
   for (int i = 0; i < NUM_CHAMBERS; i++) {
     if (chambers[i].isActive && chambers[i].targetTemp >= TEMP_MIN) {
       if (abs(chambers[i].currentTemp - chambers[i].targetTemp) <= TEMP_TOLERANCE) {
         chambers[i].atTemperature = true;
-        if (!chambers[i].timerStarted) {
-          chambers[i].timerStarted = true;
-          chambers[i].timerLastUpdate = millis();
-          String event = "EVENT:TEMP_REACHED:C" + String(i + 1) + "\n";
-          sendBLEData(event);
-        }
       } else {
         chambers[i].atTemperature = false;
       }
     }
+  }
+  
+  // NEW: Check if ALL active chambers are at temperature
+  bool allReady = true;
+  bool anyActive = false;
+  
+  for (int i = 0; i < NUM_CHAMBERS; i++) {
+    if (chambers[i].isActive && chambers[i].targetTemp >= TEMP_MIN) {
+      anyActive = true;
+      if (!chambers[i].atTemperature) {
+        allReady = false;
+        break;
+      }
+    }
+  }
+  
+  // Start all timers together when ALL active chambers reach temperature
+  if (anyActive && allReady && !allChambersAtTemp) {
+    // First time all chambers are ready - start ALL timers
+    allChambersAtTemp = true;
+    unsigned long currentTime = millis();
+    
+    for (int i = 0; i < NUM_CHAMBERS; i++) {
+      if (chambers[i].isActive && chambers[i].targetTemp >= TEMP_MIN) {
+        chambers[i].timerStarted = true;
+        chambers[i].timerLastUpdate = currentTime;
+        
+        Serial.print("Timer started for Chamber ");
+        Serial.println(i + 1);
+      }
+    }
+    
+    // Send BLE notification that all chambers are ready
+    sendBLEData("EVENT:ALL_CHAMBERS_READY\n");
+    Serial.println("*** ALL CHAMBERS AT TEMPERATURE - TIMERS STARTED ***");
+  }
+  
+  // Debug output
+  if (currentState == STATE_RUNNING) {
+    Serial.print("Temps: ");
+    for (int i = 0; i < NUM_CHAMBERS; i++) {
+      Serial.print("C");
+      Serial.print(i + 1);
+      Serial.print(":");
+      Serial.print(chambers[i].currentTemp, 1);
+      Serial.print("°C");
+      if (chambers[i].atTemperature) Serial.print("✓");
+      Serial.print(" ");
+    }
+    if (allChambersAtTemp) Serial.print("[TIMERS RUNNING]");
+    Serial.println();
   }
 }
 
@@ -556,18 +920,48 @@ void updateDisplay() {
       
       if (chambers[i].isActive) {
         char timeStr[10];
-        if (!chambers[i].timerStarted) sprintf(timeStr, "Heat");
-        else if (chambers[i].remainingTime > 0) sprintf(timeStr, "%dm", chambers[i].remainingTime);
-        else sprintf(timeStr, "Done");
+        
+        // Show different status based on timer state
+        if (!allChambersAtTemp) {
+          // Waiting for all chambers to reach temp
+          sprintf(timeStr, "Heat");
+        } else if (!chambers[i].timerStarted) {
+          // This chamber reached temp
+          sprintf(timeStr, "Rdy");
+        } else if (chambers[i].remainingTime > 0) {
+          // Timer running
+          sprintf(timeStr, "%dm", chambers[i].remainingTime);
+        } else {
+          // Timer finished
+          sprintf(timeStr, "Done");
+        }
         
         sprintf(line, "C%d:%d->%dC %s", 
                 i + 1, (int)chambers[i].currentTemp,
                 (int)chambers[i].targetTemp, timeStr);
+        
+        // Highlight active heater chamber
+        if (i == activeHeater) {
+          u8g2.drawBox(6, y - 9, 116, 11);
+          u8g2.setColorIndex(0);  // White text on black
+          u8g2.drawStr(8, y, line);
+          u8g2.setColorIndex(1);  // Back to normal
+        } else {
+          u8g2.drawStr(8, y, line);
+        }
       } else {
         sprintf(line, "C%d: OFF", i + 1);
+        u8g2.drawStr(8, y, line);
       }
-      u8g2.drawStr(8, y, line);
     }
+    
+    // Display motor status
+    u8g2.drawHLine(2, 58, 124);
+    u8g2.setFont(u8g2_font_5x7_tr);
+    char motorStatus[20];
+    sprintf(motorStatus, "Motor:%s", motorRunning ? "ON" : "OFF");
+    u8g2.drawStr(8, 63, motorStatus);
+    
   } else {
     u8g2.setFont(u8g2_font_ncenB14_tr);
     char chamberStr[15];
